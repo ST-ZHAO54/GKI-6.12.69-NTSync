@@ -1,0 +1,233 @@
+name: Build Clean GKI 6.12.69 with NTSync
+
+on:
+  workflow_dispatch:
+    inputs:
+      os_patch_level:
+        description: "GKI branch patch level (2026-03 = 6.12.69-android16-6)"
+        required: true
+        type: string
+        default: "2026-03"
+      create_release:
+        description: "Publish built ZIP and Image to GitHub Releases"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build GKI android16-6.12 (${{ inputs.os_patch_level }}) + NTSync
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        uses: endersonmenezes/free-disk-space@v4
+        with:
+          remove_android: true
+          remove_dotnet: true
+          remove_haskell: true
+          remove_tool_cache: true
+          remove_swap: true
+          remove_packages: "azure-cli google-cloud-cli microsoft-edge-stable google-chrome-stable firefox"
+          remove_packages_one_command: true
+
+      - name: Set up swap space
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 16
+
+      - name: Setup build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
+          mkdir -p "$GITHUB_WORKSPACE/kernel" "$GITHUB_WORKSPACE/git-repo"
+
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$GITHUB_WORKSPACE/git-repo/repo"
+          chmod +x "$GITHUB_WORKSPACE/git-repo/repo"
+          echo "$GITHUB_WORKSPACE/git-repo" >> "$GITHUB_PATH"
+
+          git clone --depth=1 https://github.com/WildKernels/kernel_patches.git "$GITHUB_WORKSPACE/kernel_patches"
+          git clone --depth=1 -b gki-2.0 https://github.com/WildKernels/AnyKernel3.git "$GITHUB_WORKSPACE/AnyKernel3"
+
+      - name: Sync Google GKI android16-6.12 source
+        shell: bash
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          set -euo pipefail
+          FORMATTED_BRANCH="android16-6.12-${{ inputs.os_patch_level }}"
+          COMMON_URL="https://android.googlesource.com/kernel/common"
+
+          repo init -u https://android.googlesource.com/kernel/manifest -b "common-${FORMATTED_BRANCH}" --depth=1
+
+          DEFAULT_MANIFEST=".repo/manifests/default.xml"
+          REMOTE_BRANCH=$(git ls-remote "$COMMON_URL" "${FORMATTED_BRANCH}" || true)
+          if grep -q deprecated <<< "$REMOTE_BRANCH"; then
+            sed -i "s/\"${FORMATTED_BRANCH}\"/\"deprecated\/${FORMATTED_BRANCH}\"/g" "$DEFAULT_MANIFEST"
+            echo "[!] Branch ${FORMATTED_BRANCH} is marked deprecated."
+          fi
+
+          if [[ "$FORMATTED_BRANCH" != *-lts ]]; then
+            LATEST_TAG=$(git ls-remote --tags "$COMMON_URL" "refs/tags/${FORMATTED_BRANCH}_r*" 2>/dev/null \
+              | awk '{print $2}' | grep -v '\^{}$' | sed 's|refs/tags/||' \
+              | awk -F'_r' '{print $NF+0, $0}' | sort -k1,1n | tail -n 1 | cut -d' ' -f2- || true)
+            if [ -n "$LATEST_TAG" ]; then
+              echo "[*] Pinning kernel/common to refs/tags/${LATEST_TAG}"
+              sed -i "/path=\"common\"/ s|revision=\"[^\"]*\"|revision=\"refs/tags/${LATEST_TAG}\"|" "$DEFAULT_MANIFEST"
+            fi
+          fi
+
+          export GIT_CONFIG_COUNT=2
+          export GIT_CONFIG_KEY_0=http.lowSpeedLimit
+          export GIT_CONFIG_VALUE_0=1024
+          export GIT_CONFIG_KEY_1=http.lowSpeedTime
+          export GIT_CONFIG_VALUE_1=60
+
+          for attempt in 1 2 3; do
+            echo "[*] repo sync attempt ${attempt}/3"
+            if repo sync -c --no-tags --no-clone-bundle --optimized-fetch -j16 --jobs-checkout="$(nproc)"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "ERROR: repo sync failed after 3 attempts" >&2
+              exit 1
+            fi
+            sleep 20
+          done
+
+          KERNEL_VER=$(make -s -C common kernelversion)
+          echo "KERNEL_VER=${KERNEL_VER}" >> "$GITHUB_ENV"
+          echo "[*] Synced kernel version: ${KERNEL_VER}"
+
+      - name: Apply NTSync backport patches (NO KernelSU)
+        shell: bash
+        working-directory: ${{ github.workspace }}/kernel/common
+        run: |
+          set -euo pipefail
+
+          # android16-6.12 ships an incomplete ntsync stub behind BROKEN; remove it first.
+          rm -f include/uapi/linux/ntsync.h drivers/misc/ntsync.c
+
+          patch -p1 < "$GITHUB_WORKSPACE/kernel_patches/common/ntsync/ntsync_compat_android16-6.12.patch"
+          patch -p1 < "$GITHUB_WORKSPACE/kernel_patches/common/ntsync/ntsync_base.patch"
+
+          # Enable NTSync built-in (=y) so it is always present without a kernel module loader.
+          if grep -q 'CONFIG_NTSYNC' arch/arm64/configs/gki_defconfig; then
+            sed -i 's/^.*CONFIG_NTSYNC.*$/CONFIG_NTSYNC=y/' arch/arm64/configs/gki_defconfig
+          else
+            printf '\nCONFIG_NTSYNC=y\n' >> arch/arm64/configs/gki_defconfig
+          fi
+
+          echo "[*] Checking drivers/misc/Kconfig for NTSYNC:"
+          grep -n -A 6 'config NTSYNC' drivers/misc/Kconfig
+
+          # Strip any stray patch rejects if present
+          REJS=$(find . -name '*.rej' || true)
+          if [ -n "$REJS" ]; then
+            echo "ERROR: Patch rejects detected:" >&2
+            echo "$REJS" >&2
+            exit 1
+          fi
+
+      - name: Build GKI kernel with Kleaf (Bazel)
+        shell: bash
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          set -euo pipefail
+          tools/bazel build --config=fast //common:kernel_aarch64
+
+      - name: Verify CONFIG_NTSYNC=y in built kernel
+        shell: bash
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          set -euo pipefail
+          IMAGE="bazel-bin/common/kernel_aarch64/Image"
+          test -f "$IMAGE" || { echo "ERROR: Built Image not found at $IMAGE" >&2; exit 1; }
+
+          CONFIG_FILE=""
+          for candidate in bazel-bin/common/kernel_aarch64_config/out_dir/.config; do
+            if [ -f "$candidate" ]; then CONFIG_FILE="$candidate"; break; fi
+          done
+          if [ -z "$CONFIG_FILE" ]; then
+            CONFIG_FILE=$(find bazel-bin/common -maxdepth 4 -name .config -type f 2>/dev/null | head -n1 || true)
+          fi
+
+          if [ -n "$CONFIG_FILE" ]; then
+            echo "[*] Verifying $CONFIG_FILE"
+            grep -E 'CONFIG_NTSYNC|CONFIG_ARM64_(4K|16K)_PAGES' "$CONFIG_FILE" || true
+            grep -q '^CONFIG_NTSYNC=y' "$CONFIG_FILE" || { echo "ERROR: CONFIG_NTSYNC=y missing from final .config!" >&2; exit 1; }
+          else
+            echo "::warning::Could not locate final .config; checking Image strings only."
+          fi
+
+          NTSYNC_COUNT=$(grep -ac ntsync "$IMAGE" || true)
+          echo "[*] ntsync string occurrences in Image: ${NTSYNC_COUNT}"
+          test "${NTSYNC_COUNT}" -gt 0 || { echo "ERROR: ntsync not found in built Image!" >&2; exit 1; }
+
+      - name: Package AnyKernel3 flashable ZIP and FolkPatch APM helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$OUT"
+
+          IMAGE="$GITHUB_WORKSPACE/kernel/bazel-bin/common/kernel_aarch64/Image"
+          cp "$IMAGE" "$OUT/Image"
+          cp "$IMAGE" "$GITHUB_WORKSPACE/AnyKernel3/Image"
+
+          TAG_NAME="GKI-${KERNEL_VER}-android16-${{ inputs.os_patch_level }}-NTSync"
+          echo "TAG_NAME=${TAG_NAME}" >> "$GITHUB_ENV"
+
+          # Keep clean AnyKernel3 metadata
+          (
+            cd "$GITHUB_WORKSPACE/AnyKernel3"
+            zip -r9 "$OUT/AK3-${TAG_NAME}.zip" . -x '.git*' 'README.md' '*placeholder'
+          )
+
+          # Package FolkPatch APM permission helper module
+          (
+            cd "$GITHUB_WORKSPACE/apm"
+            zip -r9 "$OUT/ntsync-perm-apm.zip" module.prop service.sh
+          )
+
+          (
+            cd "$OUT"
+            sha256sum "AK3-${TAG_NAME}.zip" Image ntsync-perm-apm.zip > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.TAG_NAME }}
+          path: dist/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.create_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG_NAME }}-${{ github.run_number }}
+          name: ${{ env.TAG_NAME }} (run #${{ github.run_number }})
+          body: |
+            纯净 GKI `android16-6.12`（`CONFIG_NTSYNC=y`，**无 KernelSU**），专为搭配 **FolkPatch** 使用而构建。
+
+            ### 产物说明
+            - `AK3-*.zip`：AnyKernel3 卡刷包（可用 Kernel Flasher 直接刷入）
+            - `Image`：原始内核镜像（供高级用户手动解包/打包 `boot.img`）
+            - `ntsync-perm-apm.zip`：FolkPatch APM 权限模块，开机自动将 `/dev/ntsync` 设为 `0666` 并修改 SELinux 标签为 `u:object_r:gpu_device:s0`
+
+            ### 注意事项
+            1. 刷入前务必在 FolkPatch 中备份原厂 `boot` / `init_boot` / `vendor_boot`。
+            2. 刷入 `AK3-*.zip` 后，需用 **FolkPatch 重新修补当前槽位的新 `boot.img`** 以保留 Root。
+            3. 安装 `ntsync-perm-apm.zip` 并重启，然后执行 `ls -lZ /dev/ntsync` 验证。
+          files: dist/*

@@ -1,0 +1,6 @@
+id=ntsync-perm-helper
+name=NTSync Permission Helper (FolkPatch)
+version=1.0.0
+versionCode=1
+author=ST-ZHAO54
+description=Sets /dev/ntsync permissions to 0666 and SELinux context to u:object_r:gpu_device:s0 at boot for Winlator/Wine.
