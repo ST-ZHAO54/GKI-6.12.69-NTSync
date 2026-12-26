@@ -6,10 +6,10 @@ CONFIG_TCP_CONG_BBR=y
 CONFIG_DEFAULT_BBR=y
 CONFIG_DEFAULT_TCP_CONG="bbr"
 
-# IPC & namespaces (kABI-safe with Droidspaces-OSS patch on android16-6.12)
-CONFIG_SYSVIPC=y
+# Namespaces & IPC (SYSVIPC/IPC_NS intentionally excluded: the Droidspaces-OSS
+# task_struct kABI patch shifts struct sched_entity se by 24 bytes and breaks
+# vendor_dlkm sched_walt.ko on OnePlus 15T PLZ110).
 CONFIG_POSIX_MQUEUE=y
-CONFIG_IPC_NS=y
 CONFIG_PID_NS=y
 CONFIG_USER_NS=y
 

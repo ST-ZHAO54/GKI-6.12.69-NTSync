@@ -57,7 +57,6 @@ jobs:
           echo "$GITHUB_WORKSPACE/git-repo" >> "$GITHUB_PATH"
 
           git clone --depth=1 https://github.com/WildKernels/kernel_patches.git "$GITHUB_WORKSPACE/kernel_patches"
-          git clone --depth=1 https://github.com/ravindu644/Droidspaces-OSS.git "$GITHUB_WORKSPACE/Droidspaces-OSS"
           git clone --depth=1 -b gki-2.0 https://github.com/WildKernels/AnyKernel3.git "$GITHUB_WORKSPACE/AnyKernel3"
 
       - name: Sync Google GKI android16-6.12 source
@@ -142,16 +141,11 @@ jobs:
             exit 1
           fi
 
-      - name: Apply Linux container (Droidspaces) kABI patches and defconfig fragment
+      - name: Apply Linux container patches (no SYSVIPC task_struct hack) and defconfig fragment
         shell: bash
         working-directory: ${{ github.workspace }}/kernel/common
         run: |
           set -euo pipefail
-
-          # Preserve task_struct kABI when enabling CONFIG_SYSVIPC=y on android16-6.12.
-          KABI_PATCH="$GITHUB_WORKSPACE/Droidspaces-OSS/Documentation/resources/kernel-patches/GKI/kernel-6.12/001.GKI-6.12-or-above-fix_sysvipc_kabi.patch"
-          test -f "$KABI_PATCH" || { echo "ERROR: SYSVIPC kABI patch not found at $KABI_PATCH" >&2; exit 1; }
-          patch -p1 < "$KABI_PATCH"
 
           # Keep stock anon dev minor numbers (avoid shifting /proc minor for Play Integrity).
           ANON_PATCH="$GITHUB_WORKSPACE/kernel_patches/common/droidspaces/fix_anon_dev_order_6.12.patch"
@@ -167,9 +161,6 @@ jobs:
           else
             echo "::warning::fix_anon_dev_order_6.12.patch not found; skipping."
           fi
-
-          # Export init_ipc_ns / put_ipc_ns so rust_binder.ko links cleanly.
-          python3 "$GITHUB_WORKSPACE/scripts/binder_ipc_ns_exports.py" "$PWD"
 
           # Install custom defconfig fragment (NTSync + BBR default + Linux containers).
           cp "$GITHUB_WORKSPACE/config/custom_defconfig.fragment" custom_defconfig.fragment
@@ -261,13 +252,18 @@ jobs:
               'CONFIG_TCP_CONG_BBR=y' \
               'CONFIG_DEFAULT_BBR=y' \
               'CONFIG_DEFAULT_TCP_CONG="bbr"' \
-              'CONFIG_SYSVIPC=y' \
               'CONFIG_POSIX_MQUEUE=y' \
-              'CONFIG_IPC_NS=y' \
               'CONFIG_PID_NS=y' \
+              'CONFIG_USER_NS=y' \
+              'CONFIG_CGROUP_DEVICE=y' \
+              'CONFIG_DEVTMPFS=y' \
               'CONFIG_OVERLAY_FS=y'; do
               grep -qx "$req" "$CONFIG_FILE" || { echo "ERROR: $req missing from final .config!" >&2; exit 1; }
             done
+            if grep -qx 'CONFIG_SYSVIPC=y' "$CONFIG_FILE"; then
+              echo "ERROR: CONFIG_SYSVIPC=y must stay disabled (breaks task_struct kABI)!" >&2
+              exit 1
+            fi
           else
             echo "::warning::Could not locate final .config; checking Image strings only."
           fi
