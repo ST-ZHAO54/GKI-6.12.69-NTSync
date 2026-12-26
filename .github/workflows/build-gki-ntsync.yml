@@ -141,6 +141,51 @@ jobs:
             exit 1
           fi
 
+      - name: Remove protected exports and protected module lists
+        shell: bash
+        working-directory: ${{ github.workspace }}/kernel
+        run: |
+          set -euo pipefail
+          # Allow stock system_dlkm modules (e.g. rfkill.ko) signed with Google's
+          # key to load on this custom-built GKI Image without -EKEYREJECTED.
+          rm -rf common/android/abi_gki_protected_exports_*
+
+          if ls -1 common/android/abi_gki_protected_exports_* >/dev/null 2>&1; then
+            echo "ERROR: abi_gki_protected_exports_* still exists after removal" >&2
+            exit 1
+          fi
+
+          if grep -q '"protected_exports_list"[[:space:]]*:[[:space:]]*"android/abi_gki_protected_exports_aarch64"' common/BUILD.bazel; then
+            perl -pi -e 's/^\s*"protected_exports_list"\s*:\s*"android\/abi_gki_protected_exports_aarch64",\s*$//;' common/BUILD.bazel
+            if grep -q '"protected_exports_list"[[:space:]]*:[[:space:]]*"android/abi_gki_protected_exports_aarch64"' common/BUILD.bazel; then
+              echo "ERROR: protected_exports_list still present in common/BUILD.bazel" >&2
+              exit 1
+            fi
+            echo "[*] Removed protected_exports_list from common/BUILD.bazel"
+          fi
+
+          if grep -q '^protected_modules = ' common/modules.bzl; then
+            sed -i 's/protected_modules = \[.*\]/protected_modules = []/' common/modules.bzl
+            if ! grep -q '^protected_modules = \[\]' common/modules.bzl; then
+              echo "ERROR: protected_modules was not cleared in common/modules.bzl" >&2
+              exit 1
+            fi
+            echo "[*] Cleared protected_modules in common/modules.bzl"
+          fi
+
+          if grep -q 'protected_module_names_list' common/BUILD.bazel; then
+            perl -pi -e 's/^\s*protected_module_names_list\s*=\s*":[A-Za-z0-9_]*_protected_module_names",\s*$//;' common/BUILD.bazel
+            if grep -q 'protected_module_names_list' common/BUILD.bazel; then
+              echo "ERROR: protected_module_names_list still present in common/BUILD.bazel" >&2
+              grep -n 'protected_module_names_list' common/BUILD.bazel >&2 || true
+              exit 1
+            fi
+            echo "[*] Removed protected_module_names_list from common/BUILD.bazel"
+          fi
+
+          echo "[*] Checking final protected_* state:"
+          grep -n 'protected_module' common/BUILD.bazel common/modules.bzl || echo "(no protected_module references remaining)"
+
       - name: Build GKI kernel with Kleaf (Bazel)
         shell: bash
         working-directory: ${{ github.workspace }}/kernel
@@ -166,7 +211,7 @@ jobs:
 
           if [ -n "$CONFIG_FILE" ]; then
             echo "[*] Verifying $CONFIG_FILE"
-            grep -E 'CONFIG_NTSYNC|CONFIG_ARM64_(4K|16K)_PAGES' "$CONFIG_FILE" || true
+            grep -E 'CONFIG_NTSYNC|CONFIG_ARM64_(4K|16K)_PAGES|CONFIG_LTO|CONFIG_MODULE_SIG|CONFIG_MODVERSIONS' "$CONFIG_FILE" || true
             grep -q '^CONFIG_NTSYNC=y' "$CONFIG_FILE" || { echo "ERROR: CONFIG_NTSYNC=y missing from final .config!" >&2; exit 1; }
           else
             echo "::warning::Could not locate final .config; checking Image strings only."
