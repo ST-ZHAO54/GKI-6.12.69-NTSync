@@ -57,6 +57,7 @@ jobs:
           echo "$GITHUB_WORKSPACE/git-repo" >> "$GITHUB_PATH"
 
           git clone --depth=1 https://github.com/WildKernels/kernel_patches.git "$GITHUB_WORKSPACE/kernel_patches"
+          git clone --depth=1 https://github.com/ravindu644/Droidspaces-OSS.git "$GITHUB_WORKSPACE/Droidspaces-OSS"
           git clone --depth=1 -b gki-2.0 https://github.com/WildKernels/AnyKernel3.git "$GITHUB_WORKSPACE/AnyKernel3"
 
       - name: Sync Google GKI android16-6.12 source
@@ -141,6 +142,46 @@ jobs:
             exit 1
           fi
 
+      - name: Apply Linux container (Droidspaces) kABI patches and defconfig fragment
+        shell: bash
+        working-directory: ${{ github.workspace }}/kernel/common
+        run: |
+          set -euo pipefail
+
+          # Preserve task_struct kABI when enabling CONFIG_SYSVIPC=y on android16-6.12.
+          KABI_PATCH="$GITHUB_WORKSPACE/Droidspaces-OSS/Documentation/resources/kernel-patches/GKI/kernel-6.12/001.GKI-6.12-or-above-fix_sysvipc_kabi.patch"
+          test -f "$KABI_PATCH" || { echo "ERROR: SYSVIPC kABI patch not found at $KABI_PATCH" >&2; exit 1; }
+          patch -p1 < "$KABI_PATCH"
+
+          # Keep stock anon dev minor numbers (avoid shifting /proc minor for Play Integrity).
+          ANON_PATCH="$GITHUB_WORKSPACE/kernel_patches/common/droidspaces/fix_anon_dev_order_6.12.patch"
+          if [ -f "$ANON_PATCH" ]; then
+            patch -p1 --forward < "$ANON_PATCH"
+            defcfg="arch/arm64/configs/gki_defconfig"
+            if grep -qx 'CONFIG_POSIX_MQUEUE=y' "$defcfg"; then
+              sed -i 's/FS_USERNS_MOUNT | FS_ANON_DEV_HIGH,/FS_USERNS_MOUNT,/' ipc/mqueue.c
+            fi
+            if grep -qx 'CONFIG_DEVTMPFS=y' "$defcfg"; then
+              sed -i '/^\t\.fs_flags = FS_ANON_DEV_HIGH,$/d' drivers/base/devtmpfs.c
+            fi
+          else
+            echo "::warning::fix_anon_dev_order_6.12.patch not found; skipping."
+          fi
+
+          # Export init_ipc_ns / put_ipc_ns so rust_binder.ko links cleanly.
+          python3 "$GITHUB_WORKSPACE/scripts/binder_ipc_ns_exports.py" "$PWD"
+
+          # Install custom defconfig fragment (NTSync + BBR default + Linux containers).
+          cp "$GITHUB_WORKSPACE/config/custom_defconfig.fragment" custom_defconfig.fragment
+
+          # Check for any patch rejects before building.
+          REJS=$(find . -name '*.rej' || true)
+          if [ -n "$REJS" ]; then
+            echo "ERROR: Patch rejects detected:" >&2
+            echo "$REJS" >&2
+            exit 1
+          fi
+
       - name: Remove protected exports and protected module lists
         shell: bash
         working-directory: ${{ github.workspace }}/kernel
@@ -191,7 +232,10 @@ jobs:
         working-directory: ${{ github.workspace }}/kernel
         run: |
           set -euo pipefail
-          tools/bazel build --config=fast //common:kernel_aarch64
+          tools/bazel build \
+            --config=fast \
+            --defconfig_fragment=//common:custom_defconfig.fragment \
+            //common:kernel_aarch64
 
       - name: Verify CONFIG_NTSYNC=y in built kernel
         shell: bash
@@ -211,8 +255,19 @@ jobs:
 
           if [ -n "$CONFIG_FILE" ]; then
             echo "[*] Verifying $CONFIG_FILE"
-            grep -E 'CONFIG_NTSYNC|CONFIG_ARM64_(4K|16K)_PAGES|CONFIG_LTO|CONFIG_MODULE_SIG|CONFIG_MODVERSIONS' "$CONFIG_FILE" || true
-            grep -q '^CONFIG_NTSYNC=y' "$CONFIG_FILE" || { echo "ERROR: CONFIG_NTSYNC=y missing from final .config!" >&2; exit 1; }
+            grep -E 'CONFIG_NTSYNC|CONFIG_ARM64_(4K|16K)_PAGES|CONFIG_LTO|CONFIG_MODULE_SIG|CONFIG_MODVERSIONS|CONFIG_TCP_CONG_BBR|CONFIG_DEFAULT_BBR|CONFIG_DEFAULT_TCP_CONG|CONFIG_SYSVIPC|CONFIG_POSIX_MQUEUE|CONFIG_IPC_NS|CONFIG_PID_NS|CONFIG_USER_NS|CONFIG_CGROUP_DEVICE|CONFIG_DEVTMPFS|CONFIG_OVERLAY_FS' "$CONFIG_FILE" || true
+            for req in \
+              'CONFIG_NTSYNC=y' \
+              'CONFIG_TCP_CONG_BBR=y' \
+              'CONFIG_DEFAULT_BBR=y' \
+              'CONFIG_DEFAULT_TCP_CONG="bbr"' \
+              'CONFIG_SYSVIPC=y' \
+              'CONFIG_POSIX_MQUEUE=y' \
+              'CONFIG_IPC_NS=y' \
+              'CONFIG_PID_NS=y' \
+              'CONFIG_OVERLAY_FS=y'; do
+              grep -qx "$req" "$CONFIG_FILE" || { echo "ERROR: $req missing from final .config!" >&2; exit 1; }
+            done
           else
             echo "::warning::Could not locate final .config; checking Image strings only."
           fi
