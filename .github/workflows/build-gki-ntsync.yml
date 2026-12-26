@@ -162,6 +162,9 @@ jobs:
             echo "::warning::fix_anon_dev_order_6.12.patch not found; skipping."
           fi
 
+          # Export init_ipc_ns / put_ipc_ns so rust_binder.ko links cleanly with CONFIG_POSIX_MQUEUE=y.
+          python3 "$GITHUB_WORKSPACE/scripts/binder_ipc_ns_exports.py" "$PWD"
+
           # Install custom defconfig fragment (NTSync + BBR default + Linux containers).
           cp "$GITHUB_WORKSPACE/config/custom_defconfig.fragment" custom_defconfig.fragment
 
