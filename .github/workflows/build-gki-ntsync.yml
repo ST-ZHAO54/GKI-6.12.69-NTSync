@@ -120,9 +120,12 @@ jobs:
           patch -p1 < "$GITHUB_WORKSPACE/kernel_patches/common/ntsync/ntsync_compat_android16-6.12.patch"
           patch -p1 < "$GITHUB_WORKSPACE/kernel_patches/common/ntsync/ntsync_base.patch"
 
-          # Enable NTSync built-in (=y) so it is always present without a kernel module loader.
+          # Enable NTSync built-in (=y) in canonical savedefconfig order so Kleaf's
+          # savedefconfig check passes.
           if grep -q 'CONFIG_NTSYNC' arch/arm64/configs/gki_defconfig; then
             sed -i 's/^.*CONFIG_NTSYNC.*$/CONFIG_NTSYNC=y/' arch/arm64/configs/gki_defconfig
+          elif grep -q '^CONFIG_OPEN_DICE=' arch/arm64/configs/gki_defconfig; then
+            sed -i '/^CONFIG_OPEN_DICE=/a CONFIG_NTSYNC=y' arch/arm64/configs/gki_defconfig
           else
             printf '\nCONFIG_NTSYNC=y\n' >> arch/arm64/configs/gki_defconfig
           fi
